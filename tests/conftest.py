@@ -724,7 +724,7 @@ def check_proj_consistency(actual, expected):
     )
     assert actual.clone_depth == expected.clone_depth
     assert actual.revision == expected.revision
-    assert actual.west_commands == expected.west_commands
+    assert actual.extension_descriptor_files == expected.extension_descriptor_files
 
 
 def tree(path: Path, prefix="") -> str:

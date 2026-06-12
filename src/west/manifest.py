@@ -14,8 +14,10 @@ import os
 import re
 import shlex
 import subprocess
+import warnings
 from collections import deque
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
@@ -58,7 +60,7 @@ QUAL_REFS_WEST = 'refs/west/'
 #: v1.0.x, so that users can say "I want schema version 1" instead of
 #: having to keep using '0.13', which was the previous version this
 #: changed.)
-SCHEMA_VERSION = '1.2'
+SCHEMA_VERSION = '1.6'
 # MAINTAINERS:
 #
 # - Make sure to update _VALID_SCHEMA_VERS if you change this.
@@ -72,11 +74,23 @@ SCHEMA_VERSION = '1.2'
 # Internal helpers
 #
 
-# The value of a west-commands as passed around during manifest
-# resolution. It can become a list due to resolving imports, even
-# though it's just a str in each individual file right now.
-# TODO: WestCommands should be promoted to a Python class, see issue #959
-WestCommandsType = str | list[str]
+
+@dataclass(frozen=True)
+class ExtensionDescriptorFile:
+    '''An extension descriptor file declared in a West project.
+
+    ``path`` is the location of the descriptor file, relative to the
+    project root.
+
+    ``base_dir`` is the directory the code file paths in the descriptor
+    file (its ``file:`` keys) are resolved against, relative to the
+    project root. It is empty (the project root) unless the descriptor
+    file is declared by a manifest imported from a project subdirectory.
+    '''
+
+    path: str
+    base_dir: str = ''
+
 
 # Type for the importer callback passed to the manifest constructor.
 # (ImportedContentType is just an alias for what it gives back.)
@@ -215,6 +229,7 @@ _VALID_SCHEMA_VERS = [
     '0.12',
     '0.13',
     '1.0',
+    '1.2',
     SCHEMA_VERSION,
 ]
 
@@ -230,36 +245,117 @@ def _load(data: str) -> Any:
         raise MalformedManifest(data) from e
 
 
-def _west_commands_list(west_commands: WestCommandsType | None) -> list[str]:
-    # Convert the raw data from a manifest file to a list of
-    # west_commands locations. (If it's already a list, make a
-    # defensive copy.)
+def _parse_west_commands(raw: Any) -> list[ExtensionDescriptorFile]:
+    # Normalize raw west-commands YAML data into a list of
+    # ExtensionDescriptorFile. Accepts:
+    #
+    #   - None, '' or []                   -> []
+    #   - str                              -> [ExtensionDescriptorFile(str)]
+    #   - list of (str | dict | ExtensionDescriptorFile)
+    #                                      -> mixed list, dicts must
+    #                                         have a 'file' key and may
+    #                                         have a 'base-dir' key
+    #   - already-parsed list[ExtensionDescriptorFile]
+    #                                      -> defensive copy
+    #
+    # Raises MalformedManifest on any other shape.
 
-    if west_commands is None:
+    # Only these values mean "no west commands". Anything else which
+    # happens to be falsy (False, 0, {}) is malformed.
+    if raw is None or raw == '':
         return []
-    elif isinstance(west_commands, str):
-        return [west_commands]
-    else:
-        return list(west_commands)
+    if isinstance(raw, str):
+        return [ExtensionDescriptorFile(path=raw)]
+    if not isinstance(raw, list):
+        raise MalformedManifest(
+            f'invalid west-commands value {raw!r}: '
+            'expected a string, a list of strings, or a list of '
+            "{file, base-dir} maps"
+        )
+
+    ret: list[ExtensionDescriptorFile] = []
+    for item in raw:
+        match item:
+            case ExtensionDescriptorFile():
+                ret.append(item)
+            case str():
+                if not item:
+                    raise MalformedManifest(
+                        'invalid west-commands element: empty string in a west-commands list'
+                    )
+                ret.append(ExtensionDescriptorFile(path=item))
+            case dict():
+                file = item.get('file')
+                if not isinstance(file, str) or not file:
+                    raise MalformedManifest(
+                        f'invalid west-commands element {item!r}: '
+                        'missing or non-string \'file\' key'
+                    )
+                base_dir = item.get('base-dir', '')
+                if not isinstance(base_dir, str):
+                    raise MalformedManifest(
+                        f'invalid west-commands element {item!r}: \'base-dir\' must be a string'
+                    )
+                # Keys can be of any YAML type, so they are not sorted.
+                extras = [key for key in item if key not in ('file', 'base-dir')]
+                if extras:
+                    raise MalformedManifest(
+                        f'invalid west-commands element {item!r}: unexpected keys {extras}'
+                    )
+                ret.append(ExtensionDescriptorFile(path=file, base_dir=base_dir))
+            case _:
+                raise MalformedManifest(
+                    f'invalid west-commands element {item!r}: '
+                    'expected a string or a {file, base-dir} map'
+                )
+    return ret
 
 
-def _west_commands_maybe_delist(west_commands: list[str]) -> WestCommandsType:
-    # Convert a west_commands list to a string if there's
-    # just one element, otherwise return the list itself.
+def _emit_west_commands(desc_files: list[ExtensionDescriptorFile]) -> str | list:
+    # Serialize a list of ExtensionDescriptorFile into the simplest
+    # YAML form that preserves info:
+    #   - all base_dir == ''  ->  single str (1 file) or list[str]
+    #   - any non-empty       ->  list of (str | {file, base-dir})
 
-    if len(west_commands) == 1:
-        return west_commands[0]
-    else:
-        return west_commands
+    if all(not d.base_dir for d in desc_files):
+        if len(desc_files) == 1:
+            return desc_files[0].path
+        return [d.path for d in desc_files]
+    return [
+        d.path if not d.base_dir else {'file': d.path, 'base-dir': d.base_dir} for d in desc_files
+    ]
 
 
-def _west_commands_merge(wc1: list[str], wc2: list[str]) -> list[str]:
-    # Merge two west_commands lists, filtering out duplicates.
+def _merge_west_commands(
+    wc1: list[ExtensionDescriptorFile], wc2: list[ExtensionDescriptorFile]
+) -> list[ExtensionDescriptorFile]:
+    # Merge two lists of extension descriptor files. A descriptor file
+    # from wc2 whose path is already in wc1 is dropped: the one in wc1
+    # keeps its position.
+    #
+    # The same path can be given both with and without a base_dir: a
+    # project can point at the descriptor file which a manifest it
+    # imports from one of its subdirectories also points at. The
+    # base_dir is then kept, so that the code file paths in the
+    # descriptor file still resolve against that subdirectory. When
+    # both have a base_dir, the one in wc1 wins.
 
-    if wc1 and wc2:
-        return wc1 + [wc for wc in wc2 if wc not in wc1]
-    else:
-        return wc1 or wc2
+    if not wc1:
+        return list(wc2)
+    if not wc2:
+        return list(wc1)
+    merged = list(wc1)
+    indexes = {d.path: i for i, d in enumerate(merged)}
+    for d in wc2:
+        i = indexes.get(d.path)
+        if i is None:
+            merged.append(d)
+        elif d.base_dir and not merged[i].base_dir:
+            _logger.debug('west-commands: %s: using base-dir %s', d.path, d.base_dir)
+            merged[i] = d
+        else:
+            _logger.debug('west-commands: keeping first %s, dropping duplicate', d.path)
+    return merged
 
 
 # Manifest import handling
@@ -412,11 +508,11 @@ class _import_ctx(NamedTuple):
     # the import tree in precedence order.
     group_filter_q: deque
 
-    # The list of west command names provided by the manifest
+    # The list of extension descriptor files declared by the manifest
     # repository itself. This is mutable state in the same way
     # 'projects' is. Manifests which are imported earlier get
     # higher precedence here as usual.
-    manifest_west_commands: list[str]
+    manifest_descriptor_files: list[ExtensionDescriptorFile]
 
     # The current restrictions on which projects the importing
     # manifest is interested in.
@@ -646,6 +742,14 @@ def validate(data: Any) -> dict[str, Any]:
         if data.get(k) is None:
             data[k] = []
 
+    # The schema accepts any value for west-commands, because pykwalify
+    # cannot describe "a string, or a list of strings and maps". Check
+    # the values here instead, so that data which passes validation
+    # does not fail later on when it is loaded.
+    _parse_west_commands((data.get('self') or {}).get('west-commands'))
+    for project in data['projects']:
+        _parse_west_commands(project.get('west-commands'))
+
     return as_dict
 
 
@@ -826,8 +930,15 @@ class Project:
     - ``clone_depth``: clone depth to fetch when first cloning the
       project, or ``None`` (the revision should not be a SHA
       if this is used)
-    - ``west_commands``: list of YAML files where extension commands in
-      the project are declared
+    - ``extension_descriptor_files``: list of `ExtensionDescriptorFile` records
+      for the extension descriptor files of the project: where each
+      one is, and the base directory the code file paths inside it are
+      resolved against
+    - ``west_commands`` (**deprecated**): list of the paths from
+      ``extension_descriptor_files``. Loses the ``base_dir`` of each
+      descriptor file; emits ``DeprecationWarning`` on read and on
+      assignment. The list is a copy: changing it in place does not
+      change the project.
     - ``topdir``: the top level directory of the west workspace
       the project is part of, or ``None``
     - ``remote_name``: the name of the remote which should be set up
@@ -848,7 +959,7 @@ class Project:
             f'Project("{self.name}", "{self.url}", '
             f'revision="{self.revision}", path={self.path!r}, '
             f'clone_depth={self.clone_depth}, '
-            f'west_commands={self.west_commands}, '
+            f'extension_descriptor_files={self.extension_descriptor_files}, '
             f'topdir={self.topdir!r}, '
             f'groups={self.groups!r}, '
             f'userdata={self.userdata!r})'
@@ -867,7 +978,7 @@ class Project:
         path: PathType | None = None,
         submodules: SubmodulesType = False,
         clone_depth: int | None = None,
-        west_commands: WestCommandsType | None = None,
+        west_commands: Any = None,
         topdir: PathType | None = None,
         remote_name: str | None = None,
         groups: GroupsType | None = None,
@@ -885,9 +996,9 @@ class Project:
         :param path: path (relative to topdir), or None for *name*
         :param submodules: submodules to pull within the project
         :param clone_depth: depth to use for initial clone
-        :param west_commands: path to a west commands specification YAML
-            file in the project, relative to its base directory,
-            or list of these
+        :param west_commands: raw west-commands value from the manifest
+            (a string, a list of strings, or a list of {file, base-dir}
+            maps), or an already-parsed list of `ExtensionDescriptorFile`
         :param topdir: the west workspace's top level directory
         :param remote_name: the name of the remote which should be
             set up if the project is being cloned (default: 'origin')
@@ -902,14 +1013,46 @@ class Project:
         self.revision = revision or _DEFAULT_REV
         self.clone_depth = clone_depth
         self.path = os.fspath(path or name)
-        self.west_commands = _west_commands_list(west_commands)
+        self.extension_descriptor_files: list[ExtensionDescriptorFile] = _parse_west_commands(
+            west_commands
+        )
         self.topdir = os.fspath(topdir) if topdir else None
         self.remote_name = remote_name or 'origin'
         self.groups: GroupsType = groups or []
         self.userdata: Any = userdata
 
-        # Internal helpers
-        self._west_commands_manifest_dirs: dict[str, str] = {}
+    @property
+    def west_commands(self) -> list[str]:
+        '''Deprecated: paths from `extension_descriptor_files`.
+
+        Use `extension_descriptor_files` instead — that exposes the
+        ``base_dir`` needed to resolve the code files named in a
+        descriptor file which was promoted from a subdirectory
+        submanifest.
+
+        Reading this returns a new list each time, so changing that list
+        in place (``append()``, etc.) does not change the project.
+        Assigning to this attribute still works: it replaces
+        `extension_descriptor_files`.
+        '''
+        warnings.warn(
+            'Project.west_commands is deprecated; use '
+            'extension_descriptor_files (list[ExtensionDescriptorFile] with .path '
+            'and .base_dir).',
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return [e.path for e in self.extension_descriptor_files]
+
+    @west_commands.setter
+    def west_commands(self, west_commands: Any) -> None:
+        warnings.warn(
+            'Project.west_commands is deprecated; assign a '
+            'list[ExtensionDescriptorFile] to extension_descriptor_files.',
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self.extension_descriptor_files = _parse_west_commands(west_commands)
 
     @property
     def path(self) -> str:
@@ -954,8 +1097,8 @@ class Project:
             ret['path'] = self.path
         if self.clone_depth:
             ret['clone-depth'] = self.clone_depth
-        if self.west_commands:
-            ret['west-commands'] = _west_commands_maybe_delist(self.west_commands)
+        if self.extension_descriptor_files:
+            ret['west-commands'] = _emit_west_commands(self.extension_descriptor_files)
         if self.groups:
             ret['groups'] = self.groups
         if isinstance(self.submodules, bool) and self.submodules:
@@ -1197,9 +1340,12 @@ class ManifestProject(Project):
       native path name format (or ``None`` if ``topdir`` is)
     - ``posixpath``: like ``abspath``, but with slashes (``/``) as
       path separators
-    - ``west_commands``:``west_commands:`` key in the manifest's
-      ``self:`` map. This may be a list of such if the self
-      section imports multiple additional files with west commands.
+    - ``extension_descriptor_files``: list of `ExtensionDescriptorFile` records
+      derived from the ``west-commands:`` key in the manifest's ``self:``
+      map (plus any extra extension descriptor files contributed by
+      self imports).
+    - ``west_commands`` (**deprecated**): paths from
+      ``extension_descriptor_files``. Emits ``DeprecationWarning`` on read.
     - ``userdata``: the parsed 'userdata' field under self in the manifest file
 
     Other readable attributes included for Project compatibility:
@@ -1215,7 +1361,7 @@ class ManifestProject(Project):
     def __repr__(self):
         return (
             f'ManifestProject(path={self.path!r}, '
-            f'west_commands={self.west_commands}, '
+            f'extension_descriptor_files={self.extension_descriptor_files}, '
             f'topdir={self.topdir!r}, '
             f'userdata={self.userdata!r})'
         )
@@ -1223,16 +1369,16 @@ class ManifestProject(Project):
     def __init__(
         self,
         path: PathType | None = None,
-        west_commands: WestCommandsType | None = None,
+        west_commands: Any = None,
         topdir: PathType | None = None,
         userdata: Any | None = None,
     ):
         '''
         :param path: Relative path to the manifest repository in the
             west workspace, if known.
-        :param west_commands: path to a west commands specification YAML
-            file in the project, relative to its base directory,
-            or list of these
+        :param west_commands: raw west-commands value from the manifest
+            (a string, a list of strings, or a list of {file, base-dir}
+            maps), or an already-parsed list of `ExtensionDescriptorFile`
         :param topdir: Root of the west workspace the manifest
             project is inside. If not given, all absolute path
             attributes (abspath and posixpath) will be None.
@@ -1262,8 +1408,9 @@ class ManifestProject(Project):
         self._posixpath: str | None = None
 
         # Extension commands.
-        self.west_commands = _west_commands_list(west_commands)
-        self._west_commands_manifest_dirs: dict[str, str] = {}
+        self.extension_descriptor_files: list[ExtensionDescriptorFile] = _parse_west_commands(
+            west_commands
+        )
 
     @property
     def abspath(self) -> str | None:
@@ -1277,8 +1424,8 @@ class ManifestProject(Project):
         ret: dict = {}
         if self.path:
             ret['path'] = self.path
-        if self.west_commands:
-            ret['west-commands'] = _west_commands_maybe_delist(self.west_commands)
+        if self.extension_descriptor_files:
+            ret['west-commands'] = _emit_west_commands(self.extension_descriptor_files)
         if self.userdata:
             ret['userdata'] = self.userdata
         return ret
@@ -2057,7 +2204,7 @@ class Manifest:
             projects={},
             project_filter=project_filter,
             group_filter_q=deque(),
-            manifest_west_commands=[],
+            manifest_descriptor_files=[],
             imap_filter=None,
             path_prefix=Path('.'),
             current_abspath=current_abspath,
@@ -2120,7 +2267,7 @@ class Manifest:
             # Create the ManifestProject instance.
             mp = ManifestProject(
                 path=self._config_path if self.topdir else self.yaml_path,
-                west_commands=self._ctx.manifest_west_commands,
+                west_commands=self._ctx.manifest_descriptor_files,
                 topdir=self.topdir,
                 userdata=self.userdata,
             )
@@ -2233,14 +2380,9 @@ class Manifest:
         # we treat imports from self as if they are defined "before"
         # the contents in the higher level manifest, so any west
         # commands imported from self have higher precedence.
-        west_commands = slf.get('west-commands')
-        if west_commands:
-            assert isinstance(west_commands, str)
-            west_commands = [west_commands]
-        else:
-            west_commands = []
-        self._ctx.manifest_west_commands[:] = _west_commands_merge(
-            self._ctx.manifest_west_commands, west_commands
+        west_commands = _parse_west_commands(slf.get('west-commands'))
+        self._ctx.manifest_descriptor_files[:] = _merge_west_commands(
+            self._ctx.manifest_descriptor_files, west_commands
         )
 
     def _assert_imports_ok(self) -> None:
@@ -2727,32 +2869,35 @@ class Manifest:
             # west commands, they logically belong to 'project'.
             # We therefore use a separate list for tracking them
             # from our current list.
-            manifest_west_commands=[],
+            manifest_descriptor_files=[],
         )
         try:
             submanifest = Manifest(topdir=self.topdir, internal_import_ctx=child_ctx)
         except RecursionError as e:
             raise _ManifestImportDepth(None, mfst_path) from e
 
-        # Patch up any extension commands in the imported data
-        # by allocating them to the project.
-
-        # If the manifest was imported from a project subdirectory
-        # (manifest_path is a relative path within the project),
-        # we need to adjust the west_commands paths to be relative
-        # to the project root, not to the manifest subdirectory.
+        # Patch up any extension commands in the imported data by
+        # allocating them to the project. If the manifest was imported
+        # from a project subdirectory, the path and base_dir of each
+        # extension descriptor file are prefixed with the subdirectory
+        # so they stay relative to the project root and the code file
+        # paths in the descriptor file still resolve correctly. A
+        # base_dir which is already set (e.g. from a resolved manifest)
+        # composes with the subdirectory rather than being overwritten
+        # by it.
         mfst_dir = Path(mfst_path) if directory_import else Path(mfst_path).parent
-        west_commands_to_merge = [
-            (mfst_dir / cmd).as_posix() for cmd in submanifest._ctx.manifest_west_commands
-        ]
-
-        # Keep track of which imported manifest directory each adjusted
-        # west-commands entry came from, so command Python files can be
-        # resolved relative to that manifest root later in commands.py.
-        for adjusted_cmd in west_commands_to_merge:
-            project._west_commands_manifest_dirs.setdefault(adjusted_cmd, str(mfst_dir))
-
-        project.west_commands = _west_commands_merge(project.west_commands, west_commands_to_merge)
+        adjusted = []
+        for desc_file in submanifest._ctx.manifest_descriptor_files:
+            base_dir = mfst_dir / desc_file.base_dir
+            adjusted.append(
+                ExtensionDescriptorFile(
+                    path=(mfst_dir / desc_file.path).as_posix(),
+                    base_dir='' if base_dir == Path('.') else base_dir.as_posix(),
+                )
+            )
+        project.extension_descriptor_files = _merge_west_commands(
+            project.extension_descriptor_files, adjusted
+        )
 
     def _import_content_from_project(self, project: Project, path: str) -> ImportedContentType:
         if not (self._ctx.import_flags & ImportFlag.FORCE_PROJECTS) and project.is_cloned():
